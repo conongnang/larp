@@ -23,21 +23,32 @@ struct MadeStripe(Mutex<()>);
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
-/// SRV, `3` = null buffer UAV, `4` = default null 2D SRV).
+/// SRV, `3` = null typed buffer UAV, `4` = default null 2D SRV, `5` = null
+/// raw buffer UAV).
 const NULL_KIND_OTHER: u8 = 0;
 const NULL_KIND_CBV: u8 = 1;
 const NULL_KIND_BUF_SRV: u8 = 2;
 const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
+const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    // A raw null unordered buffer view and a typed one are different nulls
+    // (`null_uav_buffer_desc`).
+    let buf_uav = |view: &View| {
+        if null_uav_buffer_raw(view) {
+            NULL_KIND_BUF_UAV_RAW
+        } else {
+            NULL_KIND_BUF_UAV
+        }
+    };
     match view {
         View::Constant(..) => NULL_KIND_CBV,
         View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
-        View::Placed(true, resource, _) if resource[0] == 1 => NULL_KIND_BUF_UAV,
-        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_UAV,
+        View::Placed(true, resource, _) if resource[0] == 1 => buf_uav(view),
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => buf_uav(view),
         _ => NULL_KIND_OTHER,
     }
 }
@@ -2724,6 +2735,9 @@ fn buffer_srv_on(
         let mut start = offset;
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            if grid.is_none() && element > 0 && off_element_by_bytes(shadow, offset, desc.Format, *buffer, element, at) {
+                return Some((None, 0));
+            }
             let Some((grid, at, bytes)) = grid else {
                 once!(
                     offset,
@@ -2793,6 +2807,49 @@ fn buffer_srv_on(
         offset,
     );
     Some((on_grid, shift))
+}
+
+/// A typed view (`format`, `b`) whose first byte, `offset` into `shadow`'s host
+/// copy, is not on an element of `element` bytes and has no buffer on that
+/// grid (`Shadow::on_element`): placed by byte offset where the device takes
+/// such views (`crate::byteviews::typed_srv_at`), its elements those of the
+/// title's view inside the copy. False where it cannot be (the caller leaves
+/// it null, as before). The title's menus read their vertices through one
+/// (12-byte float3, 4 or 8 bytes into an element), and left null the
+/// settings pages drew nothing (#302).
+fn off_element_by_bytes(
+    shadow: &crate::shadow::Shadow,
+    offset: u64,
+    format: DXGI_FORMAT,
+    b: D3D12_BUFFER_SRV,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    if b.StructureByteStride != 0 || b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 {
+        return false;
+    }
+    let width = shadow.host_shape().0;
+    let Some(start) = b.FirstElement.checked_mul(element).and_then(|f| f.checked_add(offset)) else {
+        return false;
+    };
+    if start >= width {
+        return false;
+    }
+    let count = u64::from(b.NumElements).min((width - start) / element) as u32;
+    if count == 0 {
+        return false;
+    }
+    let Some(host) = host() else { return false };
+    crate::byteviews::typed_srv_at(
+        &host.device,
+        &shadow.buffer,
+        format,
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        start,
+        count,
+        element,
+        at,
+    )
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -3165,6 +3222,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // A view of no bytes (or at address 0) is a null view: D3D12 takes
+            // no constant view with a location and a size of 0 (from xiaohu v2.5.1).
+            if address == 0 || size == 0 {
+                // SAFETY: a slot of our heap; a zero location and size make a null view.
+                unsafe { device.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC::default()), at) };
+                crate::shows::wrote(at, None, "null");
+                return Some((None, 0));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
@@ -3638,11 +3703,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension)
     };
@@ -3656,6 +3717,55 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         )
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and
+/// structured views are made raw on the host (`buffer_uav`) and translated
+/// shaders read untyped buffers through raw handles. A view with no
+/// description is taken as raw, as most buffer reads are.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    let words: &[u32; 10] = match view {
+        View::Unordered(_, _, Some(d)) => d,
+        View::Placed(true, _, d) => match d[..10].try_into() {
+            Ok(w) => w,
+            Err(_) => return true,
+        },
+        _ => return true,
+    };
+    let desc = uav_desc(words);
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let typed = b.StructureByteStride == 0
+        && b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 == 0
+        && desc.Format != DXGI_FORMAT_UNKNOWN;
+    !typed
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own
+/// view would be ([`null_uav_buffer_raw`]): GPU-based validation reports a
+/// typed null under a raw handle ("UAV Dimension Expected: RawBuffer,
+/// UAV Dimension In Descriptor: TypedBuffer").
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -3773,4 +3883,51 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A null unordered buffer view is of the kind the view it stands for
+    /// would have been made: raw for a raw or structured view (made raw on
+    /// the host, and read through raw handles), typed for a typed one. A
+    /// typed null under a raw handle is what GPU-based validation reports
+    /// as "UAV Dimension Expected: RawBuffer, In Descriptor: TypedBuffer".
+    #[test]
+    fn a_null_unordered_buffer_view_is_raw_where_its_view_is() {
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS, "a raw view is R32_TYPELESS");
+                assert!(b.NumElements > 0);
+            } else {
+                assert_ne!(d.Format, DXGI_FORMAT_UNKNOWN, "a typed view has a format");
+            }
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))), "raw (R32_TYPELESS, RAW)");
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))), "structured");
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))), "placed raw");
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
+        // The slot's null kind tells raw and typed apart, so a slot holding
+        // one is made again when the title writes the other there.
+        assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
+        assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
+        assert_eq!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
+    }
 }
