@@ -310,20 +310,15 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
-        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
-        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
-        // those slots so lighting & RT shadows read garbage and rendered pitch black!
-        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
-        let uncapped = std::env::var("LARP_VIEW_HEAP")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        let views = if uncapped && fits(UNCAPPED_VIEWS) {
+        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
+        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
+            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -2981,6 +2976,9 @@ fn buffer_srv_on(
         let mut start = offset;
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            if grid.is_none() && element > 0 && off_element_by_bytes(shadow, offset, desc.Format, *buffer, element, at) {
+                return Some((None, 0));
+            }
             let Some((grid, at, bytes)) = grid else {
                 once!(
                     offset,
@@ -3050,6 +3048,49 @@ fn buffer_srv_on(
         offset,
     );
     Some((on_grid, shift))
+}
+
+/// A typed view (`format`, `b`) whose first byte, `offset` into `shadow`'s host
+/// copy, is not on an element of `element` bytes and has no buffer on that
+/// grid (`Shadow::on_element`): placed by byte offset where the device takes
+/// such views (`crate::byteviews::typed_srv_at`), its elements those of the
+/// title's view inside the copy. False where it cannot be (the caller leaves
+/// it null, as before). The title's menus read their vertices through one
+/// (12-byte float3, 4 or 8 bytes into an element), and left null the
+/// settings pages drew nothing (#302).
+fn off_element_by_bytes(
+    shadow: &crate::shadow::Shadow,
+    offset: u64,
+    format: DXGI_FORMAT,
+    b: D3D12_BUFFER_SRV,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    if b.StructureByteStride != 0 || b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 {
+        return false;
+    }
+    let width = shadow.host_shape().0;
+    let Some(start) = b.FirstElement.checked_mul(element).and_then(|f| f.checked_add(offset)) else {
+        return false;
+    };
+    if start >= width {
+        return false;
+    }
+    let count = u64::from(b.NumElements).min((width - start) / element) as u32;
+    if count == 0 {
+        return false;
+    }
+    let Some(host) = host() else { return false };
+    crate::byteviews::typed_srv_at(
+        &host.device,
+        &shadow.buffer,
+        format,
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        start,
+        count,
+        element,
+        at,
+    )
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -3426,6 +3467,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // A view of no bytes (or at address 0) is a null view: D3D12 takes
+            // no constant view with a location and a size of 0 (from xiaohu v2.5.1).
+            if address == 0 || size == 0 {
+                // SAFETY: a slot of our heap; a zero location and size make a null view.
+                unsafe { device.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC::default()), at) };
+                crate::shows::wrote(at, None, "null");
+                return Some((None, 0));
+            }
             let shadow = find_in_list(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {

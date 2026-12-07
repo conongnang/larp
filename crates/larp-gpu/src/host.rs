@@ -2369,6 +2369,11 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    /// Something that orders or counts was recorded since the list was
+    /// opened though it may do no work (a global barrier of the title's or
+    /// ours, a query begin or end): the list runs even when
+    /// [`HostList::untouched`] ([`HostList::skippable`]).
+    must_run: std::sync::atomic::AtomicBool,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -6738,6 +6743,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                must_run: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -9839,6 +9845,9 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
+            } else if list.skippable() {
+                // Nothing in it for the card (`HostList::skippable`).
+                crate::allocators::skipped_empty();
             } else {
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
@@ -10692,6 +10701,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
+        self.must_run.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11164,6 +11174,29 @@ impl HostList {
             }
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Something that orders or counts was recorded into the list
+    /// ([`HostList::must_run`]).
+    pub(crate) fn must_run(&self) {
+        self.must_run.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the list can be left out of its submission: nothing recorded
+    /// since it was opened does work ([`HostList::untouched`]) or orders or
+    /// counts anything (`must_run`). D3D12 lists inherit no state, so the
+    /// card runs the same work without the list's start and end, about 6 us
+    /// each on an RX 7900 XTX (ReVictory-RDNA3: ~190 such lists a frame left
+    /// out, 41.7 -> 44.4 fps on a run route). Opt-in (`LARP_SKIP_EMPTY_LISTS=1`):
+    /// here [`HostList::untouched`] does not see draws (it was a diagnostics
+    /// count), and with it on by default the picture went black. Never while
+    /// the lists' timestamps are read.
+    pub(crate) fn skippable(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_SKIP_EMPTY_LISTS").is_ok_and(|v| v.trim() == "1"))
+            && !crate::cardzones::on()
+            && !self.must_run.load(Ordering::Relaxed)
+            && self.untouched()
     }
 
     /// Notes a pipeline the list binds.
@@ -14513,6 +14546,11 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// The host adapter's PCI vendor and device ids.
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| (d.VendorId, d.DeviceId))
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

@@ -1007,7 +1007,16 @@ mod copy {
                     (raster(panel, Look::menu(s)), 0)
                 }
                 Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
+                    // At the monitor's text scale, or smaller where that does not
+                    // fit the output (a high-DPI monitor with a small back buffer:
+                    // the panel was left out, and the pipelines' progress with it).
+                    let mut look = Look::corner(corner_scale(height));
+                    let (w, h) = size(panel, &look);
+                    let (need_w, need_h) = (w + 2 * CORNER_INSET, h + 2 * CORNER_INSET);
+                    if look.px(need_w) > width || look.px(need_h) > height {
+                        let fit = (width as f32 / need_w as f32).min(height as f32 / need_h as f32);
+                        look = Look::corner(((fit * 8.0).floor() / 8.0).max(0.5));
+                    }
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))

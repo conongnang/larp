@@ -189,3 +189,54 @@ pub(crate) fn srv(
         });
     }
 }
+
+/// A typed buffer view of `buffer` beginning at byte `offset`, `count`
+/// elements of `element` bytes each, into the slot `at`, where the device
+/// takes views by byte offset: for a typed view whose first byte is not on
+/// an element of its host copy (a 12-byte float3 stream the title places 4
+/// or 8 bytes into an element, as its menus' vertices; #302), which no
+/// element-placed view reaches. False, the slot left as it was, where the
+/// device has no such views or the runtime refuses this one (said once).
+pub(crate) fn typed_srv_at(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    mapping: u32,
+    offset: u64,
+    count: u32,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(by_offset) = by_offset(device) else {
+        return false;
+    };
+    if element == 0 || count == 0 {
+        return false;
+    }
+    let by_bytes = Desc {
+        format,
+        dimension: BYTE_OFFSET,
+        mapping,
+        offset,
+        size: u64::from(count) * element,
+        stride: 0,
+        flags: D3D12_BUFFER_SRV_FLAG_NONE,
+    };
+    // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
+    let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            made = made.is_ok(),
+            error = ?made.is_err().then(|| windows::core::Error::from(made)),
+            format = format.0,
+            offset,
+            element,
+            "buffer view off its host copy's elements: placed by byte offset (the first such view)"
+        );
+    });
+    if made.is_ok() {
+        crate::shows::wrote(at, Some(buffer), "as a buffer view by byte offset, off its elements");
+    }
+    made.is_ok()
+}

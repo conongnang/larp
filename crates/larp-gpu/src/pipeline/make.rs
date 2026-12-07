@@ -58,11 +58,12 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// When a budgeted wait first dropped a draw or dispatch with this
+    /// pipeline ([`since_start_ms`]; `u64::MAX`: never). Within
+    /// [`drop_grace`] of it a draw goes on being dropped while the pipeline
+    /// is made; past it `ready` waits in full, so a one-time draw unknown to
+    /// [`Pending::lasting`] is not lost to the budget for good (#335).
+    dropped_at: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -87,7 +88,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -106,7 +107,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -513,7 +514,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            !in_drop_grace(p.dropped_at.load(Ordering::Relaxed), since_start_ms(), drop_grace()),
             pipeline_wait_budget(),
         ) {
             BudgetedWait::SkipQuadVariant => {
@@ -528,7 +529,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    let _ = p.dropped_at.compare_exchange(u64::MAX, since_start_ms(), Ordering::Relaxed, Ordering::Relaxed);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -556,15 +557,57 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    past_grace: bool,
     budget: Option<Duration>,
 ) -> BudgetedWait {
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && !past_grace => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
+
+/// Milliseconds since the first ask for the time ([`Pending::dropped_at`]).
+fn since_start_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Whether a draw with a pipeline first budget-dropped at `dropped_at`
+/// (`u64::MAX`: never) may still be budget-dropped at `now`.
+fn in_drop_grace(dropped_at: u64, now: u64, grace: u64) -> bool {
+    dropped_at == u64::MAX || now.saturating_sub(dropped_at) < grace
+}
+
+/// How long after a pipeline's first budget-dropped draw its draws go on
+/// being dropped while it is made (`LARP_PIPELINE_DROP_GRACE_MS`, 2500 by
+/// default; 0: none, the next ask waits in full as in v1.1.6).
+///
+/// Waiting in full from the second ask on (v1.1.6, for #335) held the
+/// title's recording threads for the whole compile of every pipeline met
+/// while driving: one run's capture had them waiting 150 to 580 ms in
+/// `ready` from mesh dispatches and indirect draws, each a hitch of the
+/// frame, while the driver compiled on its own threads for up to 2.4 s.
+/// What draws every frame loses a frame or a few of one object meanwhile
+/// (it shows when made); the one-time work #335 found (lookup tables,
+/// decoration blends) is `lasting` and waited for regardless. Graphics
+/// pipelines take a driver at most 2.1 s, 90% under 0.45 s.
+fn drop_grace() -> u64 {
+    static GRACE: OnceLock<u64> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let grace = std::env::var("LARP_PIPELINE_DROP_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2500);
+        if pipeline_wait_budget().is_some() {
+            tracing::info!(
+                grace_ms = grace,
+                "pipelines: draws with a pipeline still being made go on being dropped for this long after its first \
+                 (LARP_PIPELINE_DROP_GRACE_MS), then wait for it"
+            );
+        }
+        grace
+    })}
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
@@ -778,8 +821,8 @@ fn end_episode() {
         return;
     }
     let took = ended.duration_since(e.began);
-    if took >= Duration::from_secs(1) {
-        tracing::debug!(
+    if took >= Duration::from_millis(250) {
+        tracing::info!(
             frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
             first_frame = e.frame,
             s = format_args!("{:.1}", took.as_secs_f64()),
@@ -1265,6 +1308,7 @@ fn progress() {
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                        from_legacy_folder = super::blobs::ADOPTED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
@@ -1530,18 +1574,21 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (mut workers, mut while_held) = match asked {
+    let (mut workers, while_held) = match asked {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
     if asked.is_none() && amd_host() {
+        // In play only: while the title is held at its menu it draws nothing
+        // else, and the crash these were capped for came from the optimiser
+        // merging a size query's heap index with its loads' (#1723, fixed),
+        // so the hold keeps its own count (the processors' and memory's).
         workers = workers.min(8);
-        while_held = while_held.min(8);
         tracing::info!(
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+            "host pipeline workers: AMD default capped at 8 in play, not while held at the menu (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -1796,7 +1843,75 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
+    if let Some(h) = shaders.iter().find(|s| amd_leave_out().iter().any(|o| o.eq_ignore_ascii_case(&s.hash))) {
+        return Some(amd_leave_out_why(&h.hash));
+    }
     None
+}
+
+/// Mesh program at whose dispatch AMD's RX 9000 driver loses the device
+/// (page fault, 0x887A0006): GPU crash records with breadcrumbs from RX 9060 XT
+/// and RX 9070 XT cards stopped at it (gun shop, bachelor-party zoom-in). Left
+/// out by default on an RX 9000 card (from iceboerg00/larp-amd 4.5).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// The other mesh program such records stopped at: left out only when
+/// `LARP_AMD_LEAVE_OUT` names it.
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+/// Whether an AMD PCI device id is an RX 9000 card (RDNA 4: Navi 48 0x7550,
+/// Navi 44 0x7590), by the id and not the driver.
+fn amd_rx9000(device_id: u32) -> bool {
+    device_id & 0xff00 == 0x7500
+}
+
+/// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or
+/// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card and none on others; `off`
+/// (or `0`, `none`), none; else a list of `default`, `on` (that program on any
+/// AMD card) and 16-digit hashes. A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+/// [`amd_leave_out_list`] for this host: none on a card that is not AMD's.
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| match crate::host::host().and_then(|h| h.adapter_ids()) {
+        Some((0x1002, device)) => {
+            let list = amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device));
+            if !list.is_empty() {
+                tracing::info!(device = format_args!("{device:#06x}"), programs = ?list, "pipelines: AMD programs left out (LARP_AMD_LEAVE_OUT=off draws them)");
+            }
+            list
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// Why [`amd_leave_out`] leaves `hash` out, for the log.
+fn amd_leave_out_why(hash: &str) -> &'static str {
+    match hash.to_ascii_lowercase().as_str() {
+        AMD_MESH_RX9000 => "AMD RX 9000: the driver loses the device at this mesh program's dispatch (LARP_AMD_LEAVE_OUT=off draws it)",
+        AMD_MESH_ASKED => "AMD: named in LARP_AMD_LEAVE_OUT (mesh program of a second crash record)",
+        _ => "AMD: named in LARP_AMD_LEAVE_OUT",
+    }
 }
 
 /// Compiler crashes and hangs recorded by the runtime guard, one per line
@@ -2603,5 +2718,27 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b), BudgetedWait::DefaultPath);
+    }
+
+    /// A pipeline never dropped may be; one dropped is for the grace after
+    /// its first drop, then waited for in full (#335); no grace is v1.1.6.
+    #[test]
+    fn drops_go_on_for_the_grace_only() {
+        assert!(in_drop_grace(u64::MAX, 10_000, 2500));
+        assert!(in_drop_grace(1_000, 1_000, 2500));
+        assert!(in_drop_grace(1_000, 3_499, 2500));
+        assert!(!in_drop_grace(1_000, 3_500, 2500));
+        assert!(!in_drop_grace(1_000, 1_000, 0), "no grace: the next ask waits");
+        assert!(in_drop_grace(u64::MAX, 0, 0), "the first ask is budgeted still");
+    }
+
+    #[test]
+    fn amd_leave_out_takes_rx9000_by_device_and_lists() {
+        assert!(amd_rx9000(0x7550) && amd_rx9000(0x7590) && !amd_rx9000(0x744c));
+        assert_eq!(amd_leave_out_list(None, true), [AMD_MESH_RX9000]);
+        assert!(amd_leave_out_list(None, false).is_empty());
+        assert!(amd_leave_out_list(Some("off"), true).is_empty());
+        assert_eq!(amd_leave_out_list(Some("default,4CC64E0E379E2541"), true), [AMD_MESH_RX9000, AMD_MESH_ASKED]);
+        assert_eq!(amd_leave_out_list(Some("on"), false), [AMD_MESH_RX9000]);
     }
 }
