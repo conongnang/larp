@@ -314,6 +314,6 @@ pub(crate) fn log(frames: f64) {
     );
     let empty = take_skipped_empty() as f64 / frames.max(1.0);
     if empty > 0.0 {
-        tracing::debug!("host lists left out a frame as they held nothing for the card (LARP_SKIP_EMPTY_LISTS): {empty:.1}");
+        tracing::info!("  host lists left out a frame as they held nothing for the card (LARP_SKIP_EMPTY_LISTS): {empty:.1}");
     }
 }

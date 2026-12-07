@@ -9845,8 +9845,10 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if list.skippable() {
-                // Nothing in it for the card (`HostList::skippable`).
+            } else if !own && list.skippable() {
+                // Nothing in it for the card (`HostList::skippable`). Only a
+                // title list: the layer's own (the present's copy, the
+                // overlay) record into D3D12 directly, unseen by `untouched`.
                 crate::allocators::skipped_empty();
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -11187,13 +11189,13 @@ impl HostList {
     /// counts anything (`must_run`). D3D12 lists inherit no state, so the
     /// card runs the same work without the list's start and end, about 6 us
     /// each on an RX 7900 XTX (ReVictory-RDNA3: ~190 such lists a frame left
-    /// out, 41.7 -> 44.4 fps on a run route). Opt-in (`LARP_SKIP_EMPTY_LISTS=1`):
-    /// here [`HostList::untouched`] does not see draws (it was a diagnostics
-    /// count), and with it on by default the picture went black. Never while
-    /// the lists' timestamps are read.
+    /// out, 41.7 -> 44.4 fps on a run route). Title lists only: the layer's
+    /// own record into D3D12 directly, unseen here (left out, the picture went
+    /// black). Off with `LARP_SKIP_EMPTY_LISTS=0`, and while the lists'
+    /// timestamps are read.
     pub(crate) fn skippable(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("LARP_SKIP_EMPTY_LISTS").is_ok_and(|v| v.trim() == "1"))
+        *ON.get_or_init(|| std::env::var("LARP_SKIP_EMPTY_LISTS").map_or(true, |v| v.trim() != "0"))
             && !crate::cardzones::on()
             && !self.must_run.load(Ordering::Relaxed)
             && self.untouched()

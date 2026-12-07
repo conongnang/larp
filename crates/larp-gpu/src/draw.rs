@@ -3976,6 +3976,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        list.must_run();
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4835,6 +4836,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        list.must_run();
         if self.masked_out() {
             return;
         }
@@ -6199,6 +6201,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        list.must_run();
         if self.masked_out() {
             return;
         }
@@ -6495,6 +6498,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        list.must_run();
         if self.masked_out() {
             return;
         }
@@ -6568,6 +6572,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        list.must_run();
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
